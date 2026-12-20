@@ -1,22 +1,46 @@
+
 `default_nettype none
 
 module top #(
-    parameter [31:0] f_carrier = 32'd90900000,
-    // Keep at 80 MHz: DSP filters were generated for this sample rate.
+    parameter [31:0] f_carrier = 32'd106700000, //station you want to tune to
     parameter [31:0] f_sample  = 32'd80000000
 )(
     input  wire CLK100MHZ,
     input  wire rf_p,
     input  wire rf_n,
     input  wire reset,
+    input  wire [3:2] btn,
     output wire audio_out
 );
 
-    // Constant NCO increment, unsigned Q0.32 cycles per sample.
-    // Modulo the sample rate explicitly implements bandpass undersampling.
-    localparam [31:0] f_alias = f_carrier % f_sample;
-    localparam [63:0] phase_numerator = {f_alias, 32'b0};
-    localparam [31:0] phase_increment = phase_numerator / f_sample;
+    // FM tuning parameters
+    localparam [31:0] MIN_FREQ  = 32'd88000000;
+    localparam [31:0] MAX_FREQ  = 32'd108000000;
+    localparam [31:0] FREQ_STEP = 32'd200000;
+
+    localparam [31:0] START_FREQ =
+        (f_carrier < MIN_FREQ) ? MIN_FREQ :
+        (f_carrier > MAX_FREQ) ? MAX_FREQ :
+        f_carrier;
+
+    //NCO phase increments
+    localparam [31:0] START_ALIAS = START_FREQ % f_sample;
+    localparam [31:0] MIN_ALIAS   = MIN_FREQ % f_sample;
+    localparam [31:0] MAX_ALIAS   = MAX_FREQ % f_sample;
+
+    localparam [63:0] START_NUM = {START_ALIAS, 32'b0};
+    localparam [63:0] MIN_NUM   = {MIN_ALIAS, 32'b0};
+    localparam [63:0] MAX_NUM   = {MAX_ALIAS, 32'b0};
+    localparam [63:0] STEP_NUM  = {FREQ_STEP, 32'b0};
+
+    localparam [31:0] START_PHASE = START_NUM / f_sample;
+    localparam [31:0] MIN_PHASE   = MIN_NUM / f_sample;
+    localparam [31:0] MAX_PHASE   = MAX_NUM / f_sample;
+    localparam [31:0] PHASE_STEP  = STEP_NUM / f_sample;
+
+    // Runtime tuning registers
+    reg [31:0] tuned_freq;
+    reg [31:0] phase_increment;
 
     wire clk_80mhz;
     wire locked;
@@ -27,10 +51,11 @@ module top #(
         .locked(locked)
     );
 
-    // Assert reset when requested or when the MMCM is unlocked.
-    // Release only after two rising edges of the generated clock.
+
     wire reset_async = reset | ~locked;
-    (* ASYNC_REG = "TRUE" *) reg [1:0] reset_pipe = 2'b11;
+
+    (* ASYNC_REG = "TRUE" *)
+    reg [1:0] reset_pipe = 2'b11;
 
     always @(posedge clk_80mhz or posedge reset_async) begin
         if (reset_async)
@@ -42,6 +67,98 @@ module top #(
     wire dsp_reset = reset_pipe[1];
     wire rf_enable = ~dsp_reset;
 
+    (* ASYNC_REG = "TRUE" *) reg [3:2] btn_meta;
+    (* ASYNC_REG = "TRUE" *) reg [3:2] btn_sync;
+
+    always @(posedge clk_80mhz) begin
+        if (dsp_reset) begin
+            btn_meta <= 2'b00;
+            btn_sync <= 2'b00;
+        end else begin
+            btn_meta <= btn;
+            btn_sync <= btn_meta;
+        end
+    end
+
+
+    // 20 ms debounce at 80 MHz = 1,600,000 cycles
+    localparam integer DEBOUNCE_CYCLES = f_sample / 50;
+
+    reg [$clog2(DEBOUNCE_CYCLES)-1:0] debounce_count [2:3];
+
+    reg [3:2] btn_stable;
+    reg [3:2] btn_press;
+
+    integer b;
+
+    always @(posedge clk_80mhz) begin
+        if (dsp_reset) begin
+            btn_stable <= 2'b00;
+            btn_press  <= 2'b00;
+
+            debounce_count[2] <= 0;
+            debounce_count[3] <= 0;
+        end else begin
+
+            // Button press pulses last only one clock cycle
+            btn_press <= 2'b00;
+
+            for (b = 2; b <= 3; b = b + 1) begin
+
+                if (btn_sync[b] == btn_stable[b]) begin
+                    debounce_count[b] <= 0;
+                end else begin
+                    if (debounce_count[b] ==
+                        DEBOUNCE_CYCLES - 1) begin
+
+                        btn_stable[b] <= btn_sync[b];
+                        debounce_count[b] <= 0;
+
+                        // Generate a pulse on a rising edge
+                        if (btn_sync[b])
+                            btn_press[b] <= 1'b1;
+
+                    end else begin
+                        debounce_count[b] <=
+                            debounce_count[b] + 1'b1;
+                    end
+                end
+            end
+        end
+    end
+
+
+    always @(posedge clk_80mhz) begin
+        if (dsp_reset) begin
+            tuned_freq      <= START_FREQ;
+            phase_increment <= START_PHASE;
+
+        // BTN3: decrease frequency by 200 kHz
+        end else if (btn_press[3] && !btn_press[2]) begin
+
+            if (tuned_freq <= MIN_FREQ + FREQ_STEP) begin
+                tuned_freq      <= MIN_FREQ;
+                phase_increment <= MIN_PHASE;
+            end else begin
+                tuned_freq      <= tuned_freq - FREQ_STEP;
+                phase_increment <= phase_increment - PHASE_STEP;
+            end
+
+        // BTN2: increase frequency by 200 kHz
+        end else if (btn_press[2] && !btn_press[3]) begin
+
+            if (tuned_freq >= MAX_FREQ - FREQ_STEP) begin
+                tuned_freq      <= MAX_FREQ;
+                phase_increment <= MAX_PHASE;
+            end else begin
+                tuned_freq      <= tuned_freq + FREQ_STEP;
+                phase_increment <= phase_increment + PHASE_STEP;
+            end
+
+        end
+    end
+
+//receiver processing
     wire lvds_sample;
     wire signed [7:0] iraw, qraw;
     wire mixer_ce_out;
@@ -52,8 +169,6 @@ module top #(
     wire demod_ce_out, audio_ce_out;
     reg signed [15:0] audio_sample;
 
-    // This sampler and the mixer sine/cosine LUTs each register
-    // their inputs on the same clock edge; no extra RF delay needed.
     lvds_sampler u_lvds (
         .clk(clk_80mhz),
         .rf_p(rf_p),
@@ -61,7 +176,6 @@ module top #(
         .sample(lvds_sample)
     );
 
-    // VHDL entity port names preserved exactly.
     Quadrature_Mixer u_mixer (
         .clk(clk_80mhz),
         .reset(dsp_reset),
@@ -73,8 +187,6 @@ module top #(
         .Qraw(qraw)
     );
 
-    // Identical enable/reset inputs keep the I/Q decimators aligned.
-    // Each produces signed Q13 at 80 MHz / 128 = 625 kHz.
     Decimator u_dec_i (
         .clk(clk_80mhz),
         .reset(dsp_reset),
@@ -103,8 +215,6 @@ module top #(
         .Output_before_filter(unfiltered_output)
     );
 
-    // Audio low-pass, downsample by 13, deemphasis.
-    // Output is signed Q13 at 625 kHz / 13 = 48.077 kHz.
     Output_filter u_audio_filter (
         .clk(clk_80mhz),
         .reset(dsp_reset),
@@ -114,7 +224,6 @@ module top #(
         .Out2(filtered_output)
     );
 
-    // Hold the most recent valid audio sample between audio enables.
     always @(posedge clk_80mhz) begin
         if (dsp_reset)
             audio_sample <= 16'sd0;
@@ -122,7 +231,6 @@ module top #(
             audio_sample <= filtered_output;
     end
 
-    // PWM runs continuously at 80 MHz; its 8-bit carrier is 312.5 kHz.
     audio_pwm u_pwm (
         .clk(clk_80mhz),
         .reset(dsp_reset),
