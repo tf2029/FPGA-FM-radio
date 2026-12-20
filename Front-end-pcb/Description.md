@@ -1,1 +1,1 @@
-This is a KiCad PCB that interfaces a RF line with the Digilent Arty-S7-25.  It takes an unbalanced line input and has a balun to convert it to balanced lines which connects with the LVDS pins on a PMOD connector.
+This is a KiCad PCB that interfaces a RF line with the Digilent Arty-S7-25.  It takes an unbalanced line input and uses a balun to convert it to balanced lines, which connects with the LVDS pins on a PMOD connector.
