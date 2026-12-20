@@ -1,2 +1,2 @@
 # FPGA-FM-radio
-This is an FM radio that I made on an FPGA!
+This is a project where I demodulated broadcast FM from 88-108 MHz and played the audio in real time.
